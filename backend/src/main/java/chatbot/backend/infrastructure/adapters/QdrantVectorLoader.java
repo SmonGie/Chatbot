@@ -1,6 +1,7 @@
 package chatbot.backend.infrastructure.adapters;
 
 import chatbot.backend.application.common.interfaces.VectorLoaderGateway;
+import chatbot.backend.infrastructure.hashing.FaqContentHasher;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -25,21 +26,9 @@ import java.util.concurrent.ExecutionException;
 public class QdrantVectorLoader implements VectorLoaderGateway {
     private final VectorStore vectorStore;
     private final ObjectMapper mapper = new ObjectMapper();
-
+    private final FaqContentHasher hasher = new FaqContentHasher();
     public QdrantVectorLoader(VectorStore vectorStore) {
         this.vectorStore = vectorStore;
-    }
-
-    private String calculateHash(Map<String, String> faq) throws NoSuchAlgorithmException, JsonProcessingException {
-        List<String> content = List.of(
-                faq.get("pytanie"),
-                faq.get("odpowiedz"),
-                faq.get("typ"),
-                faq.get("level")
-        );
-        byte[] contentBytes = mapper.writeValueAsBytes(content);
-        byte[] hashBytes = MessageDigest.getInstance("SHA-256").digest(contentBytes);
-        return HexFormat.of().formatHex(hashBytes);
     }
 
     private Map<String, String> getExistingDocumentHashes() throws ExecutionException, InterruptedException {
@@ -114,7 +103,7 @@ public class QdrantVectorLoader implements VectorLoaderGateway {
                         faq.get("id").getBytes(StandardCharsets.UTF_8)
                 ).toString();
 
-                String contentHash = calculateHash(faq);
+                String contentHash = hasher.calculateHash(faq);
 
                 String existingHash = existingDocumentHashes.remove(faqId);
 
