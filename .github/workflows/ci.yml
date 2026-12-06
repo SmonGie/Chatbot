@@ -14,9 +14,6 @@ jobs:
       - name: Grant execute permission for Maven Wrapper
         working-directory: backend
         run: chmod +x mvnw
-      - name: Build with Maven
+      - name: Test with Maven
         working-directory: backend
-        run: ./mvnw -B clean package -DskipTests
-      - name: show target directory
-        working-directory: backend
-        run: ls -l target
+        run: ./mvnw -B clean verify
