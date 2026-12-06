@@ -1,37 +1,40 @@
 spring:
   application:
-   name: Backend
-#  autoconfigure:
-#    exclude: org.springframework.ai.vectorstore.qdrant.autoconfigure.QdrantVectorStoreAutoConfiguration
+    name: Backend
+    faq:
+      auto-load: ${FAQ_AUTO_LOAD:true}
   ai:
     ollama:
-      base-url: http://localhost:11434
+      base-url: ${OLLAMA_BASE_URL:http://localhost:11434}
       init:
         pull-model-strategy: never
         timeout: 5m
         max-retries: 0
       chat:
         options:
-          model: SpeakLeash/bielik-11b-v2.3-instruct:Q4_K_M
+          model: SpeakLeash/bielik-4.5b-v3.0-instruct:Q8_0
           temperature: 0.4
-          top_p: 0.2
+          top-p: 0.2
       embedding:
-        model: mxbai-embed-large:335m
+        options:
+          model: mxbai-embed-large:335m
+
     vectorstore:
       qdrant:
-        host: localhost
-        port: 6334
+        host: ${QDRANT_HOST:localhost}
+        port: ${QDRANT_PORT:6334}
         collection-name: chatbot_vectors
         initialize-schema: true
+
   data:
     mongodb:
-      uri: mongodb://root:rootpassword@localhost:27017/chatbotdb?authSource=admin
-
+      uri: mongodb://${MONGO_INITDB_ROOT_USERNAME}:${MONGO_INITDB_ROOT_PASSWORD}@${MONGO_HOST:localhost}:${MONGO_PORT:27017}/${MONGO_INITDB_DATABASE:chatbotdb}?authSource=admin
+springdoc:
+  api-docs:
+    enabled: true
+  swagger-ui:
+    enabled: true
 
 server:
   port: 8080
-  address: localhost
-
-app:
-  cors:
-    allowed-origins: ${APP_CORS_ALLOWED_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
+  address: ${SERVER_ADDRESS:127.0.0.1}

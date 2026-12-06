@@ -11,15 +11,13 @@ import java.util.List;
 import java.util.UUID;
 
 @Getter
-@Setter
 
 @Document(collection = "conversations")
 public class Conversation {
     @Id
     private String id;
-    private List<Message> messages;
-    private Instant createdAt;
-    private Instant endedAt;
+    private final List<Message> messages;
+    private final Instant createdAt;
 
     Conversation() {
         this.id = UUID.randomUUID().toString();
@@ -27,16 +25,20 @@ public class Conversation {
         messages = new ArrayList<>();
     }
 
-    public void sendMessage(Message message){
-        if (endedAt != null) {
-            throw new IllegalStateException("Conversation is already ended.");
-        }
-        this.messages.add(message);
+    public List<Message> getMessages() {
+        return List.copyOf(messages);
     }
 
-    public void end() {
-        if (endedAt == null) {
-            this.endedAt = Instant.now();
+    public List<Message> getLastMessages(int amount) {
+        if (amount < 0) {
+            throw new IllegalArgumentException(
+                    "Message count cannot be negative"
+            );
         }
+
+        int size = messages.size();
+        return List.copyOf(
+                messages.subList(Math.max(0, size - amount), size)
+        );
     }
 }

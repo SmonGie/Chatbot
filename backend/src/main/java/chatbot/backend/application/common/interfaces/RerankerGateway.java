@@ -1,9 +1,9 @@
 package chatbot.backend.application.common.interfaces;
 
-import org.springframework.ai.document.Document;
+import chatbot.backend.application.knowledge.VectorDatabaseDocument;
 
 import java.util.List;
 
 public interface RerankerGateway {
-    List<Document> rerank(String query, List<Document> documents);
+    List<VectorDatabaseDocument> rerank(String query, List<VectorDatabaseDocument> documentsTemp);
 }

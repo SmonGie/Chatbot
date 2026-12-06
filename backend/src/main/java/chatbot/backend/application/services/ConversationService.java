@@ -1,196 +1,194 @@
 package chatbot.backend.application.services;
 
+import chatbot.backend.application.chat.*;
 import chatbot.backend.application.common.interfaces.RerankerGateway;
+import chatbot.backend.application.common.interfaces.VectorDatabaseSearchGateway;
+import chatbot.backend.application.enums.Degree;
+import chatbot.backend.application.knowledge.VectorDatabaseDocument;
 import chatbot.backend.domain.entities.*;
-import chatbot.backend.domain.enums.Sender;
-import chatbot.backend.domain.repositories.IConversationRepository;
+import chatbot.backend.domain.enums.FollowupMethod;
+import chatbot.backend.domain.repositories.ConversationRepository;
 import chatbot.backend.application.common.interfaces.ChatbotGateway;
-import org.checkerframework.checker.nullness.qual.NonNull;
-import org.springframework.ai.chat.messages.SystemMessage;
-import org.springframework.ai.chat.messages.UserMessage;
-import org.springframework.ai.chat.prompt.Prompt;
-import org.springframework.ai.document.Document;
-import org.springframework.ai.vectorstore.SearchRequest;
-import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
-
+import java.util.ArrayList;
 import java.util.List;
-import java.util.stream.Collectors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import lombok.extern.slf4j.Slf4j;
 
+@Slf4j
 @Service
 public class ConversationService {
-    private final IConversationRepository conversationRepository;
+    private final ConversationRepository conversationRepository;
     private final ChatbotGateway chatbotGateway;
-    private final VectorStore vectorStore;
     private final RerankerGateway rerankerGateway;
+    private final VectorDatabaseSearchGateway vectorDatabaseSearchGateway;
+    private final FollowupsService followupsService;
 
     @Autowired
-    public ConversationService(IConversationRepository conversationRepository,  ChatbotGateway chatbotGateway,  VectorStore vectorStore, RerankerGateway rerankerGateway) {
+    public ConversationService(ConversationRepository conversationRepository, ChatbotGateway chatbotGateway, RerankerGateway rerankerGateway, VectorDatabaseSearchGateway vectorDatabaseSearchGateway, FollowupsService followupsService) {
         this.conversationRepository = conversationRepository;
         this.chatbotGateway = chatbotGateway;
-        this.vectorStore = vectorStore;
         this.rerankerGateway = rerankerGateway;
+        this.vectorDatabaseSearchGateway = vectorDatabaseSearchGateway;
+        this.followupsService = followupsService;
     }
 
     public Conversation startConversation(){
         Conversation conversation = ConversationFactory.createConversation();
-        conversation.setCreatedAt(java.time.Instant.now());
         return conversationRepository.save(conversation);
     }
 
-    public void endConversation(String conversationId){
-        Conversation conversation = conversationRepository.findById(conversationId).orElseThrow();
-        conversation.setEndedAt(java.time.Instant.now());
-        conversationRepository.save(conversation);
-    }
-
-    public void sendMessage(String conversationId, Message message){
-        Conversation conversation = conversationRepository.findById(conversationId).orElseThrow();
-        message.setConversationId(conversationId);
-        conversation.sendMessage(message);
-        conversationRepository.save(conversation);
-    }
-
-    public Conversation getConversationById(String conversationId) {
-        return conversationRepository.findById(conversationId).orElse(null);
-    }
-
-    public Flux<String> streamBotResponse(String conversationId, String content) {
-        Message userMessage = MessageFactory.createUserMessage(content);
-        userMessage.setConversationId(conversationId);
-        sendMessage(conversationId, userMessage);
-
-        Conversation conversation = getConversationById(conversationId);
-
-        String rewriteContext = conversation.getMessages().stream()
-                .skip(Math.max(0, conversation.getMessages().size() - 4))
-                .map(m -> m.getSender() == Sender.BOT
-                        ? "BOT: " + m.getContent()
-                        : "UŻYTKOWNIK: " + m.getContent())
-                .collect(Collectors.joining("\n"));
-
-        String fixedContent = chatbotGateway.rewrite(content, rewriteContext);
-
-        System.out.println(fixedContent);
-
-        List<Document> similarDocs = vectorStore.similaritySearch(
-                SearchRequest.builder()
-                        .query(fixedContent)
-                        .topK(15)
-                        .similarityThreshold(0.5)
-                        .build()
+    public void sendMessage(Message message){
+        boolean found = conversationRepository.appendMessage(
+                message.getConversationId(),
+                message
         );
 
-        List<Document> reranked = rerankerGateway.rerank(fixedContent, similarDocs);
-        List<Document> limitReranked = reranked.stream().limit(5).toList();
+        if (!found) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Conversation not found");
+        }
+    }
 
-        System.out.println("\n" + limitReranked);
+    public Flux<ChatEvent> streamBotResponse(String conversationId, String query, FollowupMethod method, Degree level) {
+        return Flux.defer(() -> {
+            long startTime = System.currentTimeMillis();
+            AtomicBoolean firstChunkSent = new AtomicBoolean(false);
+            AtomicLong firstChunkTime = new AtomicLong(0);
+            AtomicInteger chunkCount = new AtomicInteger(0);
 
-        String faqsContext = limitReranked.isEmpty() ? "Brak dostępnych informacji w bazie wiedzy." : limitReranked.stream()
-                .map(d ->
-                    """
-                    [INFORMACJA]
-                    %s
-                    """.formatted(d.getText()))
-                .collect(Collectors.joining("\n"));
+            ResponseChunkBuffer chunkBuffer = new ResponseChunkBuffer();
+            return Mono.fromCallable(() ->
+                            preparePrompt(conversationId, query, level)
+                    )
+                    .subscribeOn(Schedulers.boundedElastic())
+                    .flatMapMany(prompt ->
+                            chatbotGateway.response(prompt)
+                                    .flatMap(chunk -> {
+                                        List<ChatEvent> events =
+                                                chunkBuffer.append(chunk).stream()
+                                                        .<ChatEvent>map(BotMessageChunk::new)
+                                                        .toList();
 
-        String shortHistory = conversation.getMessages().stream()
-                .skip(Math.max(0, conversation.getMessages().size() - 4))
-                .map(m -> m.getSender() == Sender.BOT
-                        ? "BOT: " + m.getContent()
-                        : "UŻYTKOWNIK: " + m.getContent())
-                .collect(Collectors.joining("\n"));
+                                        return Flux.fromIterable(events);
+                                    })
+                                    .concatWith(Flux.defer(() ->
+                                            completeResponse(
+                                                    conversationId,
+                                                    chunkBuffer,
+                                                    method,
+                                                    prompt.knowledgeContext(),
+                                                    prompt.history()
+                                            )
+                                    ))
+                    )
+                    .doOnNext(event -> {
+                        if (event instanceof BotMessageChunk) {
+                            chunkCount.incrementAndGet();
 
-        Prompt prompt = getPrompt(fixedContent, faqsContext, shortHistory);
+                            if (!firstChunkSent.get()) {
+                                firstChunkSent.set(true);
+                                long ttft = System.currentTimeMillis() - startTime;
+                                firstChunkTime.set(ttft);
 
-        StringBuilder responseBuilder = new StringBuilder();
-        StringBuilder buffer = new StringBuilder();
+                                log.info("TTFT (time to first chunk): {} ms", ttft);
+                            }
+                        }
+                    })
+                    .onErrorResume(error -> {
+                        log.warn("Response failed for conversation {}", conversationId, error);
+                        String message = "Nie udało się przygotować lub zapisać odpowiedzi.";
 
-        return chatbotGateway.response(prompt)
-                .flatMap(chunk -> {
-                    buffer.append(chunk);
+                        if (error instanceof ResponseStatusException exception && exception.getStatusCode().value() == 404) {
+                            message = "Nie znaleziono rozmowy. Rozpocznij nową rozmowę.";
+                        }
+                        return Flux.just(new ErrorEvent(message));
+                    })
+                    .doFinally(_ -> {
+                        long totalTime = System.currentTimeMillis() - startTime;
 
-                    if (buffer.length() >= 120) {
-                        String toSend = buffer.toString();
-                        buffer.setLength(0);
-                        responseBuilder.append(toSend);
+                        log.info("Total latency: {} ms", totalTime);
+                        log.info("Chunk count: {}", chunkCount.get());
 
-                        return Flux.just("data: " + toSend + "\n\n");
-                    }
+                        if (firstChunkTime.get() > 0) {
+                            long streamingTime = totalTime - firstChunkTime.get();
+                            log.info("Streaming duration: {} ms", streamingTime);
+                        }
+                    });
+        });
+    }
 
-                    return Flux.empty();
-                })
-                .concatWith(Flux.defer(() -> {
-                    Flux<String> finalText = Flux.empty();
+    private Flux<ChatEvent> completeResponse(String conversationId,
+                                            ResponseChunkBuffer chunkBuffer,
+                                            FollowupMethod method,
+                                            List<VectorDatabaseDocument> context,
+                                            List<Message> lastMessages){
+        Flux<ChatEvent> finalText =
+                chunkBuffer.flush()
+                .<Flux<ChatEvent>>map(text ->
+                        Flux.just(new BotMessageChunk(text)))
+                .orElseGet(Flux::empty);
 
-                    if (!buffer.isEmpty()) {
-                        String remainingData = buffer.toString();
-                        buffer.setLength(0);
-                        responseBuilder.append(remainingData);
+        String answer = chunkBuffer.getFullResponse();
+        Message botMessage = MessageFactory.createBotMessage(conversationId, answer);
 
-                        finalText = Flux.just("data: " + remainingData + "\n\n");
-                    }
+        Mono<Void> saveAnswer = Mono.fromRunnable(() -> sendMessage(botMessage)).subscribeOn(Schedulers.boundedElastic()).then();
 
-                    Message botMessage = MessageFactory.createBotMessage(responseBuilder.toString());
-                    botMessage.setConversationId(conversationId);
-                    conversation.sendMessage(botMessage);
+        Flux<ChatEvent> followups = Flux.defer(() ->followupsService.generateFollowups(method, answer, context, lastMessages))
+                .map(list -> (ChatEvent) new FollowupsEvent(list))
+                .onErrorResume(error -> {
+                    log.warn(
+                            "Followups could not be generated for conversation {}",
+                            conversationId,
+                            error
+                    );
 
-                    String followupPrompt = "Odpowiedź bota: " + responseBuilder;
+                    return Flux.just(new FollowupsErrorEvent(
+                            "Additional followups were not generated."
+                    ));
+                });
 
-                    Flux<String> followups = chatbotGateway.followups(followupPrompt)
-                            .map(followupsJson ->
-                                    "data: {\"type\":\"followups\",\"options\":" + followupsJson + "}\n\n"
-                            )
-                            .onErrorReturn("data: {\"type\":\"followups\",\"options\":[]}\n\n");
+        return Flux.concat(finalText, saveAnswer.thenMany(followups));
+    }
 
-                    return Flux.concat(finalText, followups);
-                }))
-                .publishOn(Schedulers.boundedElastic())
-                .doFinally(_ -> conversationRepository.save(conversation))
-                .onErrorResume(err -> {
-                    System.err.println("Streaming error: " + err.getMessage());
-                    return Flux.just("ERROR: " + err.getMessage());
+    public Flux<ChatEvent> startAndStreamBotResponse(String userContent, FollowupMethod method, Degree level) {
+        return Mono.fromCallable(this::startConversation)
+                .subscribeOn(Schedulers.boundedElastic())
+                .flatMapMany(conversation ->
+                        Flux.concat(
+                                Flux.<ChatEvent>just(new ConversationStart(conversation.getId())),
+                                streamBotResponse(conversation.getId(), userContent, method, level)
+                        )
+                )
+                .onErrorResume(error -> {
+                    log.warn("New conversation failed", error);
+
+                    return Flux.just(new ErrorEvent("Nie udało się utworzyć nowej rozmowy."));
                 });
     }
 
-    private static @NonNull Prompt getPrompt(String content, String faqsContext, String shortHistory) {
-        String systemPrompt =
-                """
-                Jesteś Tulbotem, chatbotem odpowiadającym wyłącznie na pytania o Politechnice Łódzkiej.
-                Odpowiadaj wyłącznie na podstawie przekazanego kontekstu.
-                Nie korzystaj z wiedzy spoza kontekstu i niczego nie dopowiadaj.
-                Odpowiedzi formułuj krótko i konkretnie.
-                Nie cytuj pytania użytkownika.
-                Jeśli w kontekście nie ma informacji potrzebnej do odpowiedzi, powiedz o tym wprost.
-                Jeśli pytanie nie dotyczy Politechniki Łódzkiej, poinformuj o tym uprzejmie.
-                Zawsze pozostawaj w roli Tulbota.
-                """;
+    private PromptMessage preparePrompt(String conversationId, String query, Degree level){
+        Message userMessage = MessageFactory.createUserMessage(conversationId, query);
+        sendMessage(userMessage);
 
-        String userPrompt =
-            """
-            [KONTEKST – JEDYNE ŹRÓDŁO WIEDZY]
-            %s
-            
-            [KONTEKST DIALOGOWY – NIE JEST ŹRÓDŁEM WIEDZY]
-            %s
-            
-            [AKTUALNE PYTANIE UŻYTKOWNIKA]
-            %s
-            """.formatted(faqsContext, shortHistory, content);
+        Conversation conversation = conversationRepository
+                .findById(conversationId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Conversation not found"));
 
-        return new Prompt(List.of(
-                new SystemMessage(systemPrompt),
-                new UserMessage(userPrompt)
-        ));
+        List<Message> history = new ArrayList<>(conversation.getLastMessages(4));
+
+        String rewrittenQuery = chatbotGateway.rewrite(query, history);
+
+        List<VectorDatabaseDocument> documents =vectorDatabaseSearchGateway.findSimilarDocuments(rewrittenQuery, 30, level);
+        List<VectorDatabaseDocument> context = rerankerGateway.rerank(rewrittenQuery, documents).stream().limit(5).toList();
+
+        return new PromptMessage(rewrittenQuery, history, context);
     }
-
-    public Flux<String> startAndStreamBotResponse(String userContent) {
-        Conversation conversation = startConversation();
-        String id = "data: {\"type\":\"conversationId\",\"id\":\"" + conversation.getId() + "\"}\n\n";
-        return Flux.concat(Flux.just(id), streamBotResponse(conversation.getId(), userContent));
-    }
-
 }

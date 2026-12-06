@@ -1,10 +1,16 @@
 package chatbot.backend.application.common.interfaces;
 
-import org.springframework.ai.chat.prompt.Prompt;
+import chatbot.backend.application.chat.PromptMessage;
+import chatbot.backend.domain.entities.Message;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+
+import java.util.List;
 
 public interface ChatbotGateway {
-    Flux<String> response(Prompt prompt);
-    Flux<String> followups(String answer);
-    String rewrite(String query, String context);
+    Flux<String> response(PromptMessage prompt);
+    Mono<String> followupsWithRAG(List<String> similarQuestions, List<Message> history, String answer);
+    String rewrite(String query, List<Message> context);
+    Mono<String> followupsWithPromptEngineering(String answer, List<Message> history);
+    Mono<String> followupsWithTemplates(String category);
 }
