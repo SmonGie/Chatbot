@@ -1,14 +1,17 @@
 name: TulbotCI
-on: [push]
+on: [push, pull_request]
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Start pipeline
-        run: echo "Starting CI pipeline"
-      - name: Show working directory
-        run: pwd
-      - name: Show Java version
-        run: java -version
-      - name: Show files
-        run: ls -la
+      - name: Checkout repository
+        uses: actions/checkout@v6
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+      - run: java -version
+      - name: Maven version
+        working-directory: backend
+        run: ./mvnw --version
