@@ -1,0 +1,14 @@
+name: TulbotCI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Start pipeline
+        run: echo "Starting CI pipeline"
+      - name: Show working directory
+        run: pwd
+      - name: Show Java version
+        run: java -version
+      - name: Show files
+        run: ls -la
