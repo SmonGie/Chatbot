@@ -13,6 +13,7 @@ jobs:
           java-version: '25'
       - run: java -version
       - name: Grant execute permission for Maven Wrapper
+        working-directory: backend
         run: chmod +x mvnw
       - name: Maven version
         working-directory: backend
